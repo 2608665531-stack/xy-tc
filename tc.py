@@ -29,6 +29,8 @@ if '/' in rf:
         fps = round(int(n) / int(d), 2)
 print('probe h=%s fps=%s' % (h, fps))
 
+CODEC = (os.environ.get('CODEC') or 'h265').strip().lower()
+
 args = []
 if h > 480:
     args += ['-vf', 'scale=-2:480:flags=bicubic']
@@ -42,9 +44,13 @@ if not args:
     print('no downscale needed -> stream copy')
     cmd = base + ['-c', 'copy', '-movflags', '+faststart', OUT]
 else:
-    cmd = base + args + [
-        '-c:v', 'libx265', '-preset', 'veryfast', '-crf', '34', '-tag:v', 'hvc1',
-        '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', OUT]
+    if CODEC == 'h264':
+        venc = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '26',
+                '-profile:v', 'high', '-pix_fmt', 'yuv420p']
+    else:
+        venc = ['-c:v', 'libx265', '-preset', 'veryfast', '-crf', '34',
+                '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p']
+    cmd = base + args + venc + ['-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', OUT]
 
 print('cmd:', ' '.join(cmd))
 p = subprocess.run(cmd)
