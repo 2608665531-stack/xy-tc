@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>播放</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0b0b0d;color:#e8e8ea;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+body{display:flex;flex-direction:column}
+#bar{display:flex;gap:8px;padding:10px;background:#151518;border-bottom:1px solid #26262b}
+#u{flex:1;min-width:0;background:#0b0b0d;border:1px solid #2c2c33;border-radius:10px;color:#e8e8ea;padding:10px 12px;font-size:13px;outline:none}
+#go{background:#2f6fed;border:0;border-radius:10px;color:#fff;padding:0 16px;font-size:14px}
+#go:active{background:#2559c4}
+#wrap{flex:1;position:relative;display:flex;align-items:center;justify-content:center;background:#000}
+video{width:100%;max-height:100%;background:#000}
+#msg{position:absolute;left:0;right:0;bottom:12px;text-align:center;font-size:13px;color:#ff6b6b;padding:0 16px;display:none}
+</style>
+</head>
+<body>
+<div id="bar">
+  <input id="u" placeholder="粘入视频直链（mp4 / m3u8）" autocomplete="off" spellcheck="false">
+  <button id="go">播放</button>
+</div>
+<div id="wrap">
+  <video id="v" controls playsinline webkit-playsinline preload="metadata"></video>
+  <div id="msg"></div>
+</div>
+<script>
+var v=document.getElementById('v'),u=document.getElementById('u'),m=document.getElementById('msg');
+function say(t){m.textContent=t;m.style.display=t?'block':'none';}
+function load(x){
+  x=(x||'').trim(); if(!x){say('没有地址');return;}
+  say(''); v.pause(); v.removeAttribute('src'); v.load();
+  if(/\.m3u8(\?|$)/i.test(x)){
+    import('https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js').then(function(){
+      if(window.Hls&&Hls.isSupported()){var h=new Hls({maxBufferLength:30});h.loadSource(x);h.attachMedia(v);v.play().catch(function(){});}
+      else{v.src=x;v.play().catch(function(){});}
+    }).catch(function(){v.src=x;v.play().catch(function(){});});
+  }else{
+    v.src=x; v.play().catch(function(){});
+  }
+}
+v.addEventListener('error',function(){say('加载失败：这个地址可能已失效或不支持该编码')});
+var q=new URLSearchParams(location.search).get('u');
+if(q){u.value=q;load(q);}else{u.focus();}
+document.getElementById('go').onclick=function(){load(u.value)};
+u.addEventListener('keydown',function(e){if(e.key==='Enter')load(u.value)});
+</script>
+</body>
+</html>
