@@ -1,0 +1,50 @@
+name: tc
+
+on:
+  workflow_dispatch:
+    inputs:
+      src:
+        description: "source url (m3u8 or mp4)"
+        required: true
+      name:
+        description: "output file name without .mp4"
+        required: false
+        default: "out"
+      tag:
+        description: "release tag, auto if empty"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -version | head -1
+
+      - name: transcode
+        env:
+          SRC: ${{ inputs.src }}
+          NAME: ${{ inputs.name }}
+        run: python3 tc.py
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NAME="${{ inputs.name }}"
+          TAG="${{ inputs.tag }}"
+          if [ -z "$NAME" ]; then NAME=out; fi
+          if [ -z "$TAG" ]; then TAG="tc-$(date +%Y%m%d%H%M%S)"; fi
+          ls -l "${NAME}.mp4"
+          gh release create "$TAG" "${NAME}.mp4" --repo "${{ github.repository }}" --title "$TAG" --notes "auto tc job"
+          echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
