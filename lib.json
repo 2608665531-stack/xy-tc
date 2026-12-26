@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-26T13:53:58.227Z",
+ "updated": "2026-12-26T14:00:00Z",
  "v": "0.31",
  "tasks": [
   {
@@ -7,10 +7,10 @@
    "name": "vmy4hbpjz",
    "src": "https://aka.doubaocdn.com/s/XCmK78ApF4",
    "codec": "h265",
-   "st": "run",
-   "size": 0,
-   "url": "",
-   "play": "",
+   "st": "done",
+   "size": 694617,
+   "url": "https://github.com/2608665531-stack/xy-tc/releases/download/tmy4hbpjz/vmy4hbpjz.mp4",
+   "play": "https://aka.doubaocdn.com/s/04yQHLG9tM",
    "t": 1798293174047
   }
  ]
