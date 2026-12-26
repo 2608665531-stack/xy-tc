@@ -1,5 +1,30 @@
 {
- "updated": "2026-12-26T14:10:00Z",
+ "updated": "2026-12-26T14:01:00.172Z",
  "v": "0.31",
- "tasks": []
+ "tasks": [
+  {
+   "id": 111,
+   "name": "testA",
+   "tag": "ta",
+   "src": "https://x/a",
+   "codec": "h265",
+   "st": "done",
+   "size": 123456,
+   "url": "https://github.com/a.mp4",
+   "play": "",
+   "t": 1798293647172
+  },
+  {
+   "id": 222,
+   "name": "testB",
+   "tag": "tb",
+   "src": "https://x/b",
+   "codec": "h264",
+   "st": "fail",
+   "size": 0,
+   "url": "",
+   "play": "",
+   "t": 1798293652172
+  }
+ ]
 }
