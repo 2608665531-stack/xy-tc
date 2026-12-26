@@ -1,19 +1,7 @@
 {
- "updated": "2026-12-26T14:01:00.172Z",
+ "updated": "2026-12-26T14:01:12.576Z",
  "v": "0.31",
  "tasks": [
-  {
-   "id": 111,
-   "name": "testA",
-   "tag": "ta",
-   "src": "https://x/a",
-   "codec": "h265",
-   "st": "done",
-   "size": 123456,
-   "url": "https://github.com/a.mp4",
-   "play": "",
-   "t": 1798293647172
-  },
   {
    "id": 222,
    "name": "testB",
