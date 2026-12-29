@@ -6,6 +6,11 @@
 #   SRC   必需，源直链
 #   NAME  可选，输出文件名（不含 .mp4），默认 out
 #   CRF   可选，0-51，默认 34
+#   FPS   可选，帧率，默认 28（1-120）
+#   RES   可选，目标高度（360/480/540/720/1080…），默认 480；0 = 不缩放
+#   ABR   可选，音频码率（32k/48k/64k/96k/128k…），默认 64k
+#   AC    可选，声道数 1/2，默认 2
+#   ACODEC 可选，aac(默认) / copy（原音直通，不重压）
 # 退出码：0 成功  2 缺参数  3 没有产出
 import os, re, sys, json, subprocess, tempfile, urllib.request
 
@@ -17,7 +22,22 @@ try:
     CRF = str(max(0, min(51, _v)))   # CRF 0-51，正常转码器全档位都收
 except Exception:
     CRF = '34'
-FPS = 28
+def _num(k, dft, lo, hi):
+    v = (os.environ.get(k) or '').strip()
+    try:
+        return max(lo, min(hi, int(float(v))))
+    except Exception:
+        return dft
+
+
+FPS = _num('FPS', 28, 1, 120)            # 帧率，默认 28
+RES = _num('RES', 480, 0, 2160)          # 目标高度，0 = 不缩放
+ABR = (os.environ.get('ABR') or '64k').strip() or '64k'
+if not re.match(r'^\d+[kK]$', ABR):
+    ABR = '64k'
+ABR = ABR.lower()
+AC = _num('AC', 2, 1, 2)                 # 声道，1/2
+ACODEC = 'copy' if (os.environ.get('ACODEC') or '').strip().lower() in ('copy', 'passthrough', 'original') else 'aac'
 OUT = NAME + '.mp4'
 UA = {'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122 Mobile Safari/537.36'}
 PROTO = ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto']
@@ -100,11 +120,14 @@ def localize():
 def build(args, ext_opts, src):
     base = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-xerror'] + ext_opts + list(PROTO) + [
         '-i', src, '-map', '0:v:0', '-map', '0:a:0?']
-    # 编码器固定 x265 / veryfast / CRF 0-51 / 28fps
+    # 编码器固定 x265 / veryfast / CRF 按传入 / 帧率按传入
     venc = ['-c:v', 'libx265', '-preset', 'veryfast', '-crf', CRF,
             '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-r', str(FPS)]
-    return base + args + venc + ['-c:a', 'aac', '-b:a', '64k', '-ac', '2',
-                                 '-movflags', '+faststart', '-f', 'mp4', OUT]
+    if ACODEC == 'copy':
+        aenc = ['-c:a', 'copy']
+    else:
+        aenc = ['-c:a', 'aac', '-b:a', ABR, '-ac', str(AC)]
+    return base + args + venc + aenc + ['-movflags', '+faststart', '-f', 'mp4', OUT]
 
 
 CAND = [['-allowed_extensions', 'ALL'], ['-allowed_segment_extensions', 'ALL'], []]
@@ -134,11 +157,12 @@ else:
 src_dur = duration_of(use_src, use_ext)
 print('src duration=%s' % src_dur)
 
-# 源高 > 480 才缩；帧率固定 28
+# 分辨率按目标高度缩：源高 > 目标才缩；RES=0 表示保持源分辨率
 args = []
-if h > 480:
-    args += ['-vf', 'scale=-2:480:flags=bicubic']
+if RES > 0 and (h > RES or h == 0):
+    args += ['-vf', 'scale=-2:%d:flags=bicubic' % RES]
 
+print('params: crf=%s fps=%s res=%s abr=%s ac=%s acodec=%s' % (CRF, FPS, RES or '源', ABR, AC, ACODEC))
 cmd = build(args, use_ext, use_src)
 print('cmd:', ' '.join(cmd))
 p = subprocess.run(cmd)
@@ -161,7 +185,7 @@ out_dur = duration_of(OUT, [])
 print('out=%s size=%d bytes (%.2f MB) dur=%.1fs' % (OUT, size, size / 1048576.0, out_dur))
 
 info = {'ok': True, 'size': size, 'dur': round(out_dur, 1), 'src_dur': round(src_dur, 1),
-        'crf': CRF, 'fps': FPS}
+        'crf': CRF, 'fps': FPS, 'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC}
 with open('result.json', 'w', encoding='utf-8') as f:
     json.dump(info, f, ensure_ascii=False)
 
