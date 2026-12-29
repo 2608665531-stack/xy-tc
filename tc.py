@@ -89,7 +89,12 @@ def localize():
     """把远端 m3u8 的分片全下成本地 .ts（内容仍是密文，KEY 保留远端地址交给 ffmpeg 解），
     再交一条本地 m3u8 给 ffmpeg，绕开扩展名白名单。"""
     print('localize: 下载分片到本地')
-    txt = http_get(SRC).decode('utf-8', 'ignore')
+    try:
+        txt = http_get(SRC).decode('utf-8', 'ignore')
+    except Exception as e:
+        print('localize: 拉清单失败 %s' % e); return None
+    if not txt.lstrip().startswith('#EXTM3U'):
+        print('localize: 源不是 m3u8 文本，跳过本地化'); return None
     if '#EXT-X-BYTERANGE' in txt or '#EXT-X-MAP' in txt:
         print('localize: 带 BYTERANGE/MAP，走不了本地化'); return None
     d = tempfile.mkdtemp()
@@ -104,7 +109,10 @@ def localize():
         elif s and not s.startswith('#'):
             fn = 'seg%d.ts' % n
             n += 1
-            data = http_get(abspath(SRC, s))
+            try:
+                data = http_get(abspath(SRC, s))
+            except Exception as e:
+                print('localize: 分片 %s 失败 %s' % (fn, e)); return None
             with open(os.path.join(d, fn), 'wb') as f:
                 f.write(data)
             lines.append(fn)
@@ -130,7 +138,9 @@ def build(args, ext_opts, src):
     return base + args + venc + aenc + ['-movflags', '+faststart', '-f', 'mp4', OUT]
 
 
-CAND = [['-allowed_extensions', 'ALL'], ['-allowed_segment_extensions', 'ALL'], []]
+# 只有 HLS(m3u8) 才需要绕扩展名白名单；mp4 直链带这些选项会让 ffmpeg 报 "Option not found"
+IS_HLS = ('.m3u8' in SRC.lower()) or ('/hls/' in SRC.lower())
+CAND = ([['-allowed_extensions', 'ALL'], ['-allowed_segment_extensions', 'ALL'], []] if IS_HLS else [[]])
 
 use_src, use_ext, h, fps = SRC, [], 0, 0.0
 for ext in CAND:
@@ -146,13 +156,15 @@ for ext in CAND:
         print('probe ok with %s -> h=%s fps=%s' % (ext or ['default'], h, fps))
         break
 else:
-    print('probe h=0，转本地化分片')
-    loc = localize()
+    print('probe h=0')
+    loc = localize() if IS_HLS else None
     if loc:
         hh = probe(['-allowed_extensions', 'ALL'], loc, 'height')
         h = int(hh) if hh.isdigit() else 0
         use_src = loc
         print('localize probe h=%s' % h)
+    else:
+        print('非 HLS 或本地化失败，直接按原链转')
 
 src_dur = duration_of(use_src, use_ext)
 print('src duration=%s' % src_dur)
@@ -167,13 +179,15 @@ cmd = build(args, use_ext, use_src)
 print('cmd:', ' '.join(cmd))
 p = subprocess.run(cmd)
 if p.returncode != 0 or not os.path.exists(OUT):
-    print('first try rc=%s，转本地化重试' % p.returncode)
-    loc = localize()
+    print('first try rc=%s' % p.returncode)
+    loc = localize() if IS_HLS else None
     if loc:
         src_dur = src_dur or duration_of(loc, ['-allowed_extensions', 'ALL'])
         cmd = build(args, [], loc)
         print('retry cmd:', ' '.join(cmd))
         subprocess.run(cmd)
+    elif not IS_HLS:
+        print('非 HLS 源，不做本地化重试')
 
 # ---------------- 出件检查 ----------------
 # 只判断「有没有产出」：成品本来就是几 MB 的短视频也很正常，不做大小/时长门槛。
