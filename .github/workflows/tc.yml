@@ -49,9 +49,9 @@ on:
 permissions:
   contents: write
 
-# 按 tag 分组：不同任务并行，不会互相排队（同一 tag 才串行，防重复创建 Release）
+# 按 tag 分组：不同任务并行互不排队；同一 tag 才串行（防并发建出同名 Release）
 concurrency:
-  group: tc-${{ inputs.tag }}
+  group: tc-${{ inputs.tag || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -82,35 +82,39 @@ jobs:
           PRESET: ${{ inputs.preset }}
         run: python3 tc.py
 
-      # 成功发成品；失败也发一条（带 error.json），让客户端能读到真实原因
+      # 成功发成品；失败也发一条（带 error.json），让客户端读到真实原因
       - name: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NAME_RAW: ${{ inputs.name }}
+          TAG_RAW: ${{ inputs.tag }}
+          PARAMS: "crf=${{ inputs.crf }} fps=${{ inputs.fps }} res=${{ inputs.res }} abr=${{ inputs.abr }} ac=${{ inputs.ac }} acodec=${{ inputs.acodec }} preset=${{ inputs.preset }}"
         run: |
-          NAME="${{ inputs.name }}"
-          TAG="${{ inputs.tag }}"
-          if [ -z "$NAME" ]; then NAME=out; fi
-          if [ -z "$TAG" ]; then TAG="tc-$(date +%Y%m%d%H%M%S)"; fi
-          P="crf=${{ inputs.crf }} fps=${{ inputs.fps }} res=${{ inputs.res }} abr=${{ inputs.abr }} ac=${{ inputs.ac }} acodec=${{ inputs.acodec }} preset=${{ inputs.preset }}"
-          if [ -f "${NAME}.mp4" ]; then
+          NAME=$(printf '%s' "$NAME_RAW" | tr -cd 'A-Za-z0-9_.-')
+          TAG=$(printf '%s' "$TAG_RAW" | tr -cd 'A-Za-z0-9_.-')
+          [ -z "$NAME" ] && NAME=out
+          [ -z "$TAG" ] && TAG="tc-$(date +%Y%m%d%H%M%S)"
+          echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
+          if [ -s "${NAME}.mp4" ] && [ -f result.json ]; then
             NOTES="$(cat result.json)"
-            gh release create "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" \
-              --title "$TAG" --notes "$NOTES"
-            echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
-            echo "OK SIZE=$(stat -c%s "${NAME}.mp4") $P" >> $GITHUB_STEP_SUMMARY
+            (gh release create "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" \
+              --title "$TAG" --notes "$NOTES") || \
+            gh release upload "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" --clobber
+            echo "OK SIZE=$(stat -c%s "${NAME}.mp4") $PARAMS" >> $GITHUB_STEP_SUMMARY
           elif [ -f error.json ]; then
             NOTES="$(cat error.json)"
-            gh release create "$TAG" error.json --repo "${{ github.repository }}" \
-              --title "$TAG · 失败" --notes "$NOTES"
-            echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
-            echo "FAIL $(cat error.json) $P" >> $GITHUB_STEP_SUMMARY
+            (gh release create "$TAG" error.json --repo "${{ github.repository }}" \
+              --title "$TAG · 失败" --notes "$NOTES") || \
+            gh release upload "$TAG" error.json --repo "${{ github.repository }}" --clobber
+            echo "FAIL $(cat error.json) $PARAMS" >> $GITHUB_STEP_SUMMARY
           else
             echo "既没有成品也没有 error.json" >> $GITHUB_STEP_SUMMARY
+            exit 1
           fi
 
       - name: result
         run: |
           if [ "${{ steps.tc.outcome }}" != "success" ]; then
-            echo "转码步骤失败，细节见上面的 transcode 日志或 Release 里的 error.json"
+            echo "转码步骤失败，细节见上面 transcode 日志，或 Release 里的 error.json"
             exit 1
           fi
