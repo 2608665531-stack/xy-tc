@@ -1,22 +1,28 @@
 name: tc
 
-# 独立的云端转码工作流：派一条 src 直链 → 跑 ffmpeg → 产物挂到 Release
-# 编码器固定 H.265；CRF / 帧率 / 分辨率 / 音频 / 预设 全部由调用方传参
+# 独立的云端转码工作流
+#   视频：派一条 src 直链 → 跑 ffmpeg → 产物挂到 Release（编码器固定 H.265）
+#   音频：派一条加密音频直链（ncm/qmc/mflac/kgm/kwm…）→ um 解密 → 转 mp3 → 挂到 Release
+#   参数全部由调用方传，不填走默认
 
 on:
   workflow_dispatch:
     inputs:
       src:
-        description: "source url (m3u8 or mp4)"
+        description: "source url (m3u8 / mp4 / 加密音频 / 普通音频)"
         required: true
       name:
-        description: "output file name without .mp4"
+        description: "output file name without extension"
         required: false
         default: "out"
       tag:
         description: "release tag, auto if empty"
         required: false
         default: ""
+      kind:
+        description: "auto(默认，按扩展名判断) / video / audio"
+        required: false
+        default: "auto"
       crf:
         description: "0-51，常用 18(极清) 22 26 30 34(默认) 38 42 46(极省)"
         required: false
@@ -30,7 +36,7 @@ on:
         required: false
         default: "480"
       abr:
-        description: "音频码率 32k/48k/64k/96k/128k，默认 64k"
+        description: "视频内音频码率 32k/48k/64k/96k/128k，默认 64k"
         required: false
         default: "64k"
       ac:
@@ -45,6 +51,10 @@ on:
         description: "x265 预设 ultrafast/veryfast(默认)/fast/medium/slow"
         required: false
         default: "veryfast"
+      mp3br:
+        description: "音频模式 mp3 码率 32k-320k，默认 320k（源本身是 mp3 时原样直通）"
+        required: false
+        default: "320k"
 
 permissions:
   contents: write
@@ -67,12 +77,37 @@ jobs:
           sudo apt-get install -y -qq ffmpeg
           ffmpeg -version | head -1
 
+      # 音频解密组件（unlock-music CLI）只在来源是加密音频 / 显式 audio 模式时才下载
+      - name: install um (audio decrypt)
+        env:
+          SRC: ${{ inputs.src }}
+          KIND: ${{ inputs.kind }}
+        run: |
+          u="${SRC%%\?*}"; u="${u%%\#*}"; u="${u,,}"
+          need=0
+          case "$u" in
+            *.ncm|*.qmc0|*.qmc2|*.qmc3|*.qmc4|*.qmc6|*.qmc8|*.qmcflac|*.qmcogg|*.tkm|\
+            *.mflac|*.mflac0|*.mflac1|*.mflac2|*.mflaca|*.mflach|*.mflacl|*.mflacm|\
+            *.mgg|*.mgg0|*.mgg1|*.mgg2|*.mgga|*.mggh|*.mggl|*.mggm|\
+            *.kgm|*.kgma|*.kgm.flac|*.kgg|*.vpr|*.vpr.flac|*.kwm|*.xm|\
+            *.tm0|*.tm2|*.tm3|*.tm6|*.x2m|*.x3m|*.bkc*|*.mmp4|*.ofl_en) need=1 ;;
+            *) [ "$KIND" = "audio" ] && need=1 ;;
+          esac
+          if [ "$need" != "1" ]; then echo "not audio -> skip um"; exit 0; fi
+          sudo curl -sSL --retry 3 -o /tmp/um.gz \
+            "https://github.com/2608665531-stack/xy-tc/releases/download/tools/um-linux-amd64.gz"
+          sudo gunzip -c /tmp/um.gz > /usr/local/bin/um
+          sudo chmod +x /usr/local/bin/um
+          sha256sum /usr/local/bin/um | cut -c1-16
+          /usr/local/bin/um --version | head -3
+
       - name: transcode
         id: tc
         continue-on-error: true
         env:
           SRC: ${{ inputs.src }}
           NAME: ${{ inputs.name }}
+          KIND: ${{ inputs.kind }}
           CRF: ${{ inputs.crf }}
           FPS: ${{ inputs.fps }}
           RES: ${{ inputs.res }}
@@ -80,27 +115,31 @@ jobs:
           AC: ${{ inputs.ac }}
           ACODEC: ${{ inputs.acodec }}
           PRESET: ${{ inputs.preset }}
+          MP3BR: ${{ inputs.mp3br }}
         run: python3 tc.py
 
-      # 成功发成品；失败也发一条（带 error.json），让客户端读到真实原因
+      # 成功发成品（mp4 或 mp3）；失败也发一条（带 error.json），让客户端读到真实原因
       - name: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NAME_RAW: ${{ inputs.name }}
           TAG_RAW: ${{ inputs.tag }}
-          PARAMS: "crf=${{ inputs.crf }} fps=${{ inputs.fps }} res=${{ inputs.res }} abr=${{ inputs.abr }} ac=${{ inputs.ac }} acodec=${{ inputs.acodec }} preset=${{ inputs.preset }}"
+          PARAMS: "kind=${{ inputs.kind }} crf=${{ inputs.crf }} fps=${{ inputs.fps }} res=${{ inputs.res }} abr=${{ inputs.abr }} ac=${{ inputs.ac }} acodec=${{ inputs.acodec }} preset=${{ inputs.preset }} mp3br=${{ inputs.mp3br }}"
         run: |
-          NAME=$(printf '%s' "$NAME_RAW" | tr -cd 'A-Za-z0-9_.-')
+          NAME=$(printf '%s' "$NAME_RAW" | sed -E 's/[^A-Za-z0-9_.-]/_/g; s/^\.+//' | sed -E 's/\.(mp4|mp3|m4a|mkv|flv|ts)$//I')
           TAG=$(printf '%s' "$TAG_RAW" | tr -cd 'A-Za-z0-9_.-')
           [ -z "$NAME" ] && NAME=out
           [ -z "$TAG" ] && TAG="tc-$(date +%Y%m%d%H%M%S)"
           echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
-          if [ -s "${NAME}.mp4" ] && [ -f result.json ]; then
+          OUT=""
+          [ -s "${NAME}.mp4" ] && OUT="${NAME}.mp4"
+          [ -z "$OUT" ] && [ -s "${NAME}.mp3" ] && OUT="${NAME}.mp3"
+          if [ -n "$OUT" ] && [ -f result.json ]; then
             NOTES="$(cat result.json)"
-            (gh release create "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" \
+            (gh release create "$TAG" "$OUT" result.json --repo "${{ github.repository }}" \
               --title "$TAG" --notes "$NOTES") || \
-            gh release upload "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" --clobber
-            echo "OK SIZE=$(stat -c%s "${NAME}.mp4") $PARAMS" >> $GITHUB_STEP_SUMMARY
+            gh release upload "$TAG" "$OUT" result.json --repo "${{ github.repository }}" --clobber
+            echo "OK FILE=$OUT SIZE=$(stat -c%s "$OUT") $PARAMS" >> $GITHUB_STEP_SUMMARY
           elif [ -f error.json ]; then
             NOTES="$(cat error.json)"
             (gh release create "$TAG" error.json --repo "${{ github.repository }}" \
