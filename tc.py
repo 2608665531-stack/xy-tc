@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-# 云端转码（独立版）：
-#   输入  SRC（m3u8 / mp4 直链）→ 输出无密 mp4（H.265 / 28fps / CRF 0-51）
-#   只判断有没有产出（文件存在且非空）；短视频出几 MB 属正常，不做大小/时长门槛。
+# 云端转码（独立版 v1.2）：
+#   输入  SRC（m3u8 / mp4 直链 / 本地文件）→ 输出无密 mp4（H.265）
+#   出件只判断「有没有产出」（文件存在且非空）；短视频出几 MB 属正常，不做大小/时长门槛。
 # 环境变量：
-#   SRC   必需，源直链
-#   NAME  可选，输出文件名（不含 .mp4），默认 out
-#   CRF   可选，0-51，默认 34
-#   FPS   可选，帧率，默认 28（1-120）
-#   RES   可选，目标高度（360/480/540/720/1080…），默认 480；0 = 不缩放
-#   ABR   可选，音频码率（32k/48k/64k/96k/128k…），默认 64k
-#   AC    可选，声道数 1/2，默认 2
-#   ACODEC 可选，aac(默认) / copy（原音直通，不重压）
+#   SRC     必需，源直链
+#   NAME    可选，输出文件名（不含 .mp4），默认 out
+#   CRF     可选，0-51，默认 34
+#   FPS     可选，帧率 1-120，默认 28
+#   RES     可选，目标高度 360/480/540/720/1080…，默认 480；0 = 不缩放
+#   ABR     可选，音频码率 32k/48k/64k/96k/128k，默认 64k
+#   AC      可选，声道 1/2，默认 2
+#   ACODEC  可选，aac(默认) / copy(原音直通)
+#   PRESET  可选，x265 预设 ultrafast..placebo，默认 veryfast
 # 退出码：0 成功  2 缺参数  3 没有产出
-import os, re, sys, json, subprocess, tempfile, urllib.request
+import os, re, sys, json, subprocess, tempfile, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 SRC = (os.environ.get('SRC') or '').strip()
 NAME = (os.environ.get('NAME') or 'out').strip()
@@ -22,6 +24,8 @@ try:
     CRF = str(max(0, min(51, _v)))   # CRF 0-51，正常转码器全档位都收
 except Exception:
     CRF = '34'
+
+
 def _num(k, dft, lo, hi):
     v = (os.environ.get(k) or '').strip()
     try:
@@ -38,9 +42,16 @@ if not re.match(r'^\d+[kK]$', ABR):
 ABR = ABR.lower()
 AC = _num('AC', 2, 1, 2)                 # 声道，1/2
 ACODEC = 'copy' if (os.environ.get('ACODEC') or '').strip().lower() in ('copy', 'passthrough', 'original') else 'aac'
+PRESET = (os.environ.get('PRESET') or 'veryfast').strip().lower()
+if PRESET not in ('ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo'):
+    PRESET = 'veryfast'
+
 OUT = NAME + '.mp4'
+ERR_JSON = 'error.json'
 UA = {'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122 Mobile Safari/537.36'}
 PROTO = ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto']
+MAP_INIT = 0     # 缓存 #EXT-X-MAP 的初始化段
+MAP_CACHE = {}   # 同一个 URL 只下一次（BYTERANGE 复用）
 
 if not SRC:
     print('no SRC'); sys.exit(2)
@@ -50,12 +61,29 @@ def _run(cmd, timeout=None):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
+def http_get(url, timeout=120, tries=3):
+    """带重试的下载；HTTP 错误也重试，最后抛出。"""
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            time.sleep(1.5 * (i + 1))
+    raise last
+
+
 def probe(ext_opts, src, entry, fmt=False):
     if fmt:
         args = ['ffprobe', '-v', 'error'] + ext_opts + list(PROTO) + ['-show_entries', 'format=' + entry, '-of', 'csv=p=0', src]
     else:
         args = ['ffprobe', '-v', 'error'] + ext_opts + list(PROTO) + ['-select_streams', 'v:0', '-show_entries', 'stream=' + entry, '-of', 'csv=p=0', src]
-    r = _run(args, timeout=300)
+    try:
+        r = _run(args, timeout=300)
+    except Exception:
+        return ''
     out = (r.stdout or '').strip()
     if r.returncode != 0:
         return ''
@@ -70,11 +98,6 @@ def duration_of(src, ext_opts):
         return 0.0
 
 
-def http_get(url, timeout=120):
-    req = urllib.request.Request(url, headers=UA)
-    return urllib.request.urlopen(req, timeout=timeout).read()
-
-
 def abspath(base, u):
     if u.startswith('http://') or u.startswith('https://'):
         return u
@@ -85,52 +108,132 @@ def abspath(base, u):
     return base.rsplit('/', 1)[0] + '/' + u
 
 
+def pick_variant(txt, base):
+    """master playlist：挑 BANDWIDTH 最高的那条子清单（同样带宽优先高分辨率）。"""
+    lines = [l.strip() for l in txt.splitlines()]
+    best, best_key = None, (-1, -1)
+    for i, s in enumerate(lines):
+        if s.startswith('#EXT-X-STREAM-INF'):
+            bw = re.search(r'BANDWIDTH=(\d+)', s)
+            rs = re.search(r'RESOLUTION=(\d+)x(\d+)', s)
+            cur_key = (int(bw.group(1)) if bw else 0, int(rs.group(2)) if rs else 0)
+            # 下一行非注释且非空就是子清单地址
+            for j in range(i + 1, len(lines)):
+                if lines[j] and not lines[j].startswith('#'):
+                    if cur_key > best_key:
+                        best_key, best = cur_key, lines[j]
+                    break
+    return abspath(base, best) if best else None
+
+
 def localize():
-    """把远端 m3u8 的分片全下成本地 .ts（内容仍是密文，KEY 保留远端地址交给 ffmpeg 解），
-    再交一条本地 m3u8 给 ffmpeg，绕开扩展名白名单。"""
-    print('localize: 下载分片到本地')
+    """把远端 HLS 落成本地：分片并发下到本地、改写 KEY/MAP/分片地址，
+    再交一条本地 m3u8 给 ffmpeg，绕开扩展名白名单与分片偶发失败。"""
+    print('localize: 拉清单')
+    base_url = SRC
     try:
         txt = http_get(SRC).decode('utf-8', 'ignore')
     except Exception as e:
-        print('localize: 拉清单失败 %s' % e); return None
+        print('localize: 清单拉取失败 %s' % e); return None
     if not txt.lstrip().startswith('#EXTM3U'):
         print('localize: 源不是 m3u8 文本，跳过本地化'); return None
-    if '#EXT-X-BYTERANGE' in txt or '#EXT-X-MAP' in txt:
-        print('localize: 带 BYTERANGE/MAP，走不了本地化'); return None
+
+    # master → 选码率最高的子清单
+    if '#EXT-X-STREAM-INF' in txt:
+        sub = pick_variant(txt, SRC)
+        if not sub:
+            print('localize: master 里没找到子清单'); return None
+        print('localize: master → %s' % sub)
+        base_url = sub
+        try:
+            txt = http_get(sub).decode('utf-8', 'ignore')
+        except Exception as e:
+            print('localize: 子清单拉取失败 %s' % e); return None
+
     d = tempfile.mkdtemp()
-    lines, n = [], 0
-    for ln in txt.splitlines():
-        s = ln.strip()
-        if s.startswith('#EXT-X-KEY'):
-            s = re.sub(r'URI="([^"]+)"', lambda m: 'URI="%s"' % abspath(SRC, m.group(1)), s)
-            lines.append(s)
-        elif s.startswith('#EXT-X-MEDIA') or s.startswith('#EXT-X-STREAM'):
-            lines.append(s)
-        elif s and not s.startswith('#'):
-            fn = 'seg%d.ts' % n
+    lines = [l.strip() for l in txt.splitlines()]
+    has_byterange = '#EXT-X-BYTERANGE' in txt
+    has_map = '#EXT-X-MAP' in txt
+
+    # 每个分片 URL 映射一个本地文件（同一 URL 多段只下一次，BYTERANGE 走整文件）
+    plan, n = [], 0
+    for ln in lines:
+        if not ln or ln.startswith('#'):
+            continue
+        u = abspath(base_url, ln)
+        if u not in MAP_CACHE:
+            MAP_CACHE[u] = ('blob%d.ts' if has_byterange else 'seg%d.ts') % n
             n += 1
+        plan.append((u, MAP_CACHE[u]))
+
+    uniq, seen = [], set()
+    for u, fn in plan:
+        if u in seen:
+            continue
+        seen.add(u)
+        uniq.append((u, fn))
+
+    print('localize: %d 个分片（%s）' % (len(uniq), 'byerange' if has_byterange else '常规'))
+
+    def fetch(item):
+        u, fn = item
+        data = http_get(u, tries=3)
+        with open(os.path.join(d, fn), 'wb') as f:
+            f.write(data)
+        return fn
+
+    try:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            list(ex.map(fetch, uniq))
+    except Exception as e:
+        print('localize: 分片下载失败 %s' % e); return None
+
+    # 初始化段（fMP4 / CMAF）；每个 MAP 行对应一个本地文件
+    map_map = {}
+    if has_map:
+        idx = 0
+        for ln in lines:
+            if not ln.startswith('#EXT-X-MAP'):
+                continue
+            m = re.search(r'URI="([^"]+)"', ln)
+            if not m:
+                continue
+            u = abspath(base_url, m.group(1))
+            fn = 'init%d.mp4' % idx
+            idx += 1
             try:
-                data = http_get(abspath(SRC, s))
+                with open(os.path.join(d, fn), 'wb') as f:
+                    f.write(http_get(u))
             except Exception as e:
-                print('localize: 分片 %s 失败 %s' % (fn, e)); return None
-            with open(os.path.join(d, fn), 'wb') as f:
-                f.write(data)
-            lines.append(fn)
+                print('localize: 初始化段失败 %s' % e); return None
+            map_map[ln] = fn
+            print('localize: 初始化段 -> %s' % fn)
+
+    # 重写清单：KEY 留远端绝对地址（ffmpeg 自己解密），分片/MAP 换成本地文件
+    out = []
+    for ln in lines:
+        if ln.startswith('#EXT-X-KEY'):
+            out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="%s"' % abspath(base_url, m.group(1)), ln))
+        elif ln.startswith('#EXT-X-MAP'):
+            out.append(re.sub(r'URI="([^"]+)"', lambda m: 'URI="%s"' % map_map[ln], ln))
+        elif ln and not ln.startswith('#'):
+            out.append(MAP_CACHE[abspath(base_url, ln)])
         else:
-            lines.append(s)
+            out.append(ln)
+
     p = os.path.join(d, 'local.m3u8')
     with open(p, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(lines) + '\n')
-    print('localize: %d 个分片 -> %s' % (n, p))
+        f.write('\n'.join(out) + '\n')
+    print('localize: 本地清单 -> %s' % p)
     return p
 
 
 def build(args, ext_opts, src):
     base = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-xerror'] + ext_opts + list(PROTO) + [
         '-i', src, '-map', '0:v:0', '-map', '0:a:0?']
-    # 编码器固定 x265 / veryfast / CRF 按传入 / 帧率按传入
-    venc = ['-c:v', 'libx265', '-preset', 'veryfast', '-crf', CRF,
-            '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-r', str(FPS)]
+    venc = ['-c:v', 'libx265', '-preset', PRESET, '-crf', CRF,
+            '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-r', str(FPS),
+            '-max_muxing_queue_size', '1024']
     if ACODEC == 'copy':
         aenc = ['-c:a', 'copy']
     else:
@@ -138,8 +241,20 @@ def build(args, ext_opts, src):
     return base + args + venc + aenc + ['-movflags', '+faststart', '-f', 'mp4', OUT]
 
 
-# 只有 HLS(m3u8) 才需要绕扩展名白名单；mp4 直链带这些选项会让 ffmpeg 报 "Option not found"
-IS_HLS = ('.m3u8' in SRC.lower()) or ('/hls/' in SRC.lower())
+def fail(msg):
+    """把失败原因写成 error.json，workflow 会连它一起挂到 Release，客户端能读到真因。"""
+    print('ERROR: %s' % msg)
+    try:
+        with open(ERR_JSON, 'w', encoding='utf-8') as f:
+            json.dump({'ok': False, 'reason': msg, 'src': SRC, 'crf': CRF, 'fps': FPS,
+                       'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC}, f, ensure_ascii=False)
+    except Exception:
+        pass
+    sys.exit(3)
+
+
+# 只有 HLS 才需要绕扩展名白名单；mp4 直链带这些选项会让 ffmpeg 报 "Option not found"
+IS_HLS = ('.m3u8' in SRC.lower()) or ('/hls/' in SRC.lower()) or ('.m3u' in SRC.lower())
 CAND = ([['-allowed_extensions', 'ALL'], ['-allowed_segment_extensions', 'ALL'], []] if IS_HLS else [[]])
 
 use_src, use_ext, h, fps = SRC, [], 0, 0.0
@@ -157,14 +272,14 @@ for ext in CAND:
         break
 else:
     print('probe h=0')
-    loc = localize() if IS_HLS else None
+    loc = localize()
     if loc:
         hh = probe(['-allowed_extensions', 'ALL'], loc, 'height')
         h = int(hh) if hh.isdigit() else 0
-        use_src = loc
+        use_src, use_ext = loc, []
         print('localize probe h=%s' % h)
     else:
-        print('非 HLS 或本地化失败，直接按原链转')
+        print('本地化也拿不到，直接按原链转')
 
 src_dur = duration_of(use_src, use_ext)
 print('src duration=%s' % src_dur)
@@ -174,33 +289,31 @@ args = []
 if RES > 0 and (h > RES or h == 0):
     args += ['-vf', 'scale=-2:%d:flags=bicubic' % RES]
 
-print('params: crf=%s fps=%s res=%s abr=%s ac=%s acodec=%s' % (CRF, FPS, RES or '源', ABR, AC, ACODEC))
+print('params: crf=%s fps=%s res=%s abr=%s ac=%s acodec=%s preset=%s'
+      % (CRF, FPS, RES or '源', ABR, AC, ACODEC, PRESET))
 cmd = build(args, use_ext, use_src)
 print('cmd:', ' '.join(cmd))
 p = subprocess.run(cmd)
 if p.returncode != 0 or not os.path.exists(OUT):
     print('first try rc=%s' % p.returncode)
-    loc = localize() if IS_HLS else None
+    loc = localize()
     if loc:
         src_dur = src_dur or duration_of(loc, ['-allowed_extensions', 'ALL'])
         cmd = build(args, [], loc)
         print('retry cmd:', ' '.join(cmd))
         subprocess.run(cmd)
-    elif not IS_HLS:
-        print('非 HLS 源，不做本地化重试')
 
 # ---------------- 出件检查 ----------------
-# 只判断「有没有产出」：成品本来就是几 MB 的短视频也很正常，不做大小/时长门槛。
 if not os.path.exists(OUT) or os.path.getsize(OUT) <= 0:
-    print('ERROR: 没有产出'); sys.exit(3)
+    fail('没有产出（源可能已失效、需要鉴权，或分片全失败）')
 
 size = os.path.getsize(OUT)
-out_dur = duration_of(OUT, [])
-print('out=%s size=%d bytes (%.2f MB) dur=%.1fs' % (OUT, size, size / 1048576.0, out_dur))
+out_dur = duration_of(OUT, [])          # 只用来记录，不参与判定
+pretty = '%.2f MB' % (size / 1048576.0)
+print('out=%s size=%d bytes (%s) dur=%.1fs' % (OUT, size, pretty, out_dur))
 
 info = {'ok': True, 'size': size, 'dur': round(out_dur, 1), 'src_dur': round(src_dur, 1),
-        'crf': CRF, 'fps': FPS, 'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC}
+        'crf': CRF, 'fps': FPS, 'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC, 'preset': PRESET}
 with open('result.json', 'w', encoding='utf-8') as f:
     json.dump(info, f, ensure_ascii=False)
-
 print('OK %s' % json.dumps(info, ensure_ascii=False))
