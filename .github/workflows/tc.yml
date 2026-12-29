@@ -1,5 +1,8 @@
 name: tc
 
+# 独立的云端转码工作流：派一条 src 直链 → 跑 ffmpeg → 产物挂到 Release
+# 参数固定：H.265 / 28fps / CRF 34|36|38（档位由调用方传 crf）
+
 on:
   workflow_dispatch:
     inputs:
@@ -14,13 +17,17 @@ on:
         description: "release tag, auto if empty"
         required: false
         default: ""
-      codec:
-        description: "h265 or h264"
+      crf:
+        description: "34 (省流) | 36 (标准) | 38 (极小)"
         required: false
-        default: "h265"
+        default: "34"
 
 permissions:
   contents: write
+
+concurrency:
+  group: tc-encode
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -39,7 +46,7 @@ jobs:
         env:
           SRC: ${{ inputs.src }}
           NAME: ${{ inputs.name }}
-          CODEC: ${{ inputs.codec }}
+          CRF: ${{ inputs.crf }}
         run: python3 tc.py
 
       - name: publish
@@ -50,6 +57,9 @@ jobs:
           TAG="${{ inputs.tag }}"
           if [ -z "$NAME" ]; then NAME=out; fi
           if [ -z "$TAG" ]; then TAG="tc-$(date +%Y%m%d%H%M%S)"; fi
-          ls -l "${NAME}.mp4"
-          gh release create "$TAG" "${NAME}.mp4" --repo "${{ github.repository }}" --title "$TAG" --notes "auto tc job"
+          ls -lH "${NAME}.mp4"
+          NOTES="$(cat result.json)"
+          gh release create "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" \
+            --title "$TAG" --notes "$NOTES"
           echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
+          echo "CRF=${{ inputs.crf }} SIZE=$(stat -c%s "${NAME}.mp4")" >> $GITHUB_STEP_SUMMARY
