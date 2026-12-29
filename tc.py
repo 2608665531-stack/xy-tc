@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-# 云端转码（独立版 v1.2）：
-#   输入  SRC（m3u8 / mp4 直链 / 本地文件）→ 输出无密 mp4（H.265）
-#   出件只判断「有没有产出」（文件存在且非空）；短视频出几 MB 属正常，不做大小/时长门槛。
+# 云端转码（独立版 v1.3）：
+#   视频模式：输入 SRC（m3u8 / mp4 直链）→ 输出无密 mp4（H.265）
+#   音频模式：输入 SRC（各平台加密音频 / 普通音频直链）→ 解密（um）→ 输出 mp3
+#   出件只判断「有没有产出」；短视频/音频出几 MB 属正常，不做大小/时长门槛。
 # 环境变量：
 #   SRC     必需，源直链
 #   NAME    可选，输出文件名（不含 .mp4），默认 out
@@ -12,8 +13,11 @@
 #   AC      可选，声道 1/2，默认 2
 #   ACODEC  可选，aac(默认) / copy(原音直通)
 #   PRESET  可选，x265 预设 ultrafast..placebo，默认 veryfast
+#   KIND    可选 auto(默认)/video/audio；auto 时按 URL 扩展名判断
+#   MP3BR   可选 音频模式 mp3 码率 32k-320k，默认 320k（源本身是 mp3 时原样直通）
+#   UM_BIN  可选 um（unlock-music CLI）路径，默认取 PATH 里的 um
 # 退出码：0 成功  2 缺参数  3 没有产出
-import os, re, sys, json, subprocess, tempfile, time, urllib.request, posixpath
+import os, re, sys, json, subprocess, tempfile, time, urllib.request, posixpath, shutil
 from concurrent.futures import ThreadPoolExecutor
 
 SRC = (os.environ.get('SRC') or '').strip()
@@ -47,7 +51,38 @@ PRESET = (os.environ.get('PRESET') or 'veryfast').strip().lower()
 if PRESET not in ('ultrafast', 'superfast', 'veryfast', 'faster', 'fast', 'medium', 'slow', 'slower', 'veryslow', 'placebo'):
     PRESET = 'veryfast'
 
-OUT = NAME + '.mp4'
+# ---------------- 音频参数 ----------------
+KIND = (os.environ.get('KIND') or 'auto').strip().lower()
+if KIND not in ('auto', 'video', 'audio'):
+    KIND = 'auto'
+MP3BR = (os.environ.get('MP3BR') or '320k').strip().lower()
+if not re.match(r'^\d+[kK]$', MP3BR) or not (32 <= int(MP3BR[:-1]) <= 320):
+    MP3BR = '320k'
+UM = os.environ.get('UM_BIN') or 'um'
+
+# 各平台加密格式（unlock-music 支持范围）
+ENC_EXTS = {'ncm', 'qmc0', 'qmc2', 'qmc3', 'qmc4', 'qmc6', 'qmc8', 'qmcflac', 'qmcogg', 'tkm',
+            'mflac', 'mflac0', 'mflac1', 'mflac2', 'mflaca', 'mflach', 'mflacl', 'mflacm',
+            'mgg', 'mgg0', 'mgg1', 'mgg2', 'mgga', 'mggh', 'mggl', 'mggm',
+            'kgm', 'kgma', 'kgg', 'vpr', 'kwm', 'xm', 'tm0', 'tm2', 'tm3', 'tm6', 'x2m', 'x3m',
+            'bkcmp3', 'bkcflac', 'bkcogg', 'bkcwav', 'bkcwma', 'bkcm4a', 'bkcape', 'mmp4', 'ofl_en'}
+PLAIN_AUDIO_EXTS = {'mp3', 'flac', 'wav', 'm4a', 'aac', 'ogg', 'wma', 'ape', 'opus'}
+
+
+def _url_ext(url):
+    path = re.split(r'[?#]', url, 1)[0]
+    base = path.rsplit('/', 1)[-1].lower()
+    for e in ('kgm.flac', 'vpr.flac'):
+        if base.endswith('.' + e):
+            return e
+    return base.rsplit('.', 1)[-1] if '.' in base else ''
+
+
+SRC_EXT = _url_ext(SRC) if SRC else ''
+IS_AUDIO = KIND == 'audio' or (KIND == 'auto' and (SRC_EXT in ENC_EXTS or SRC_EXT in PLAIN_AUDIO_EXTS))
+# NAME 里自带 .mp4/.mp3 之类的扩展名先摘掉，最终扩展名由模式决定
+NAME = re.sub(r'\.(mp4|mp3|m4a|mkv|flv|ts)$', '', NAME, flags=re.I) or 'out'
+OUT = NAME + ('.mp3' if IS_AUDIO else '.mp4')
 ERR_JSON = 'error.json'
 UA = {'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122 Mobile Safari/537.36'}
 PROTO = ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto']
@@ -69,6 +104,25 @@ def http_get(url, timeout=120, tries=3):
             req = urllib.request.Request(url, headers=UA)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read()
+        except Exception as e:
+            last = e
+            time.sleep(1.5 * (i + 1))
+    raise last
+
+
+def download_to(url, dest, timeout=600, tries=3):
+    """流式下载到文件（大音频不占内存），带重试；返回字节数。"""
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=UA)
+            with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, 'wb') as f:
+                while True:
+                    b = r.read(1 << 16)
+                    if not b:
+                        break
+                    f.write(b)
+            return os.path.getsize(dest)
         except Exception as e:
             last = e
             time.sleep(1.5 * (i + 1))
@@ -268,10 +322,14 @@ def fail(msg):
     except Exception:
         pass
     try:
+        info = {'ok': False, 'reason': msg, 'src': SRC, 'kind': ('audio' if IS_AUDIO else 'video')}
+        if IS_AUDIO:
+            info.update({'src_fmt': SRC_EXT, 'mp3br': MP3BR})
+        else:
+            info.update({'crf': CRF, 'fps': FPS, 'res': RES, 'abr': ABR, 'ac': AC,
+                         'acodec': ACODEC, 'preset': PRESET})
         with open(ERR_JSON, 'w', encoding='utf-8') as f:
-            json.dump({'ok': False, 'reason': msg, 'src': SRC, 'crf': CRF, 'fps': FPS,
-                       'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC, 'preset': PRESET},
-                      f, ensure_ascii=False)
+            json.dump(info, f, ensure_ascii=False)
     except Exception:
         pass
     sys.exit(3)
@@ -294,6 +352,176 @@ def run_ffmpeg(cmd):
         pass
     return p.returncode, tail
 
+
+# ================= 音频模式：解密（um）→ mp3 =================
+ANSI = re.compile(r'\x1b\[[0-9;]*m')
+KGM_MAGIC = bytes([0x7C, 0xD5, 0x32, 0xEB, 0x86, 0x02, 0x7F, 0x4B,
+                   0xA8, 0xAF, 0xA6, 0x8E, 0x0F, 0xFF, 0x99, 0x14])
+VPR_MAGIC = bytes([0x05, 0x28, 0xBC, 0x96, 0xE9, 0xE4, 0x5A, 0x43,
+                   0x91, 0xAA, 0xBD, 0xD0, 0x7A, 0xF5, 0x36, 0x31])
+
+
+def _um_msg(text):
+    """从 um 日志里抽一句人话的失败原因。"""
+    t = ANSI.sub('', text or '')
+    m = re.findall(r'"error"\s*:\s*"((?:[^"\\]|\\.)*)"', t)
+    msg = m[-1] if m else ''
+    if not msg:
+        rows = [x.strip() for x in t.splitlines() if x.strip()]
+        msg = rows[-1][:200] if rows else ''
+    low = msg.lower()
+    if 'no any decoder can resolve' in low:
+        return '无法识别或解密失败（不是受支持的加密格式，或密钥不匹配）'
+    if 'magic header' in low:
+        return '文件头不匹配（文件损坏或不是该格式）'
+    if 'qmc' in low and ('key' in low or '密钥' in msg):
+        return 'QQ 音乐解密失败（新版 mflac/mgg 需要客户端密钥，无法离线解）'
+    return msg
+
+
+def um_decrypt(inp, outdir):
+    """调 um（unlock-music CLI）解密；返回 (输出路径 or None, 错误说明)。"""
+    os.makedirs(outdir, exist_ok=True)
+    try:
+        p = subprocess.run([UM, '-o', outdir, '--overwrite', '-i', inp],
+                           capture_output=True, text=True, timeout=3600)
+    except FileNotFoundError:
+        return None, '解密组件未安装（先把 um 下载成可执行文件并放进 PATH 或 UM_BIN）'
+    except Exception as e:
+        return None, '解密组件运行失败：%s' % e
+    got = []
+    for root, _, fs in os.walk(outdir):
+        for f in fs:
+            fp = os.path.join(root, f)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                got.append(fp)
+    if got:
+        got.sort(key=lambda x: -os.path.getsize(x))
+        return got[0], ''
+    raw = (p.stdout or '') + '\n' + (p.stderr or '')
+    return None, _um_msg(raw) or ('解密失败（exit %s）' % p.returncode)
+
+
+def sniff_audio_ext(path, cur):
+    """文件头兜底识别：URL 没扩展名或扩展名不对时按魔数判断。"""
+    try:
+        with open(path, 'rb') as f:
+            h = f.read(16)
+    except Exception:
+        return cur
+    if h[:8] == b'CTENFDAM':
+        return 'ncm'
+    if h[:10] == b'yeelion-ku':
+        return 'kwm'
+    if h == KGM_MAGIC:
+        return 'kgm'
+    if h == VPR_MAGIC:
+        return 'vpr'
+    return cur
+
+
+def format_info(path):
+    """ffprobe 读容器名与时长 -> (format_name, duration)"""
+    try:
+        r = _run(['ffprobe', '-v', 'error', '-show_entries', 'format=format_name,duration',
+                  '-of', 'default=nw=1', path], timeout=180)
+    except Exception:
+        return '', 0.0
+    if r.returncode != 0:
+        return '', 0.0
+    d = {}
+    for ln in (r.stdout or '').splitlines():
+        if '=' in ln:
+            k, v = ln.split('=', 1)
+            d[k.strip()] = v.strip()
+    try:
+        return d.get('format_name', ''), float(d.get('duration') or 0)
+    except Exception:
+        return d.get('format_name', ''), 0.0
+
+
+def audio_flow():
+    wd = tempfile.mkdtemp()
+    # 源文件名要保留（QQ 的 mflac/mgg 靠文件名里的歌曲 mid 推导密钥）
+    base = re.split(r'[?#]', SRC, 1)[0].rsplit('/', 1)[-1]
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', base)[:120].strip()
+    ext = SRC_EXT
+    if ext not in ENC_EXTS and ext not in PLAIN_AUDIO_EXTS:
+        stem = re.sub(r'\.[A-Za-z0-9]{1,8}$', '', base) or 'in'
+        ext = ''
+    else:
+        stem = base[:-(len(ext) + 1)] if base.lower().endswith('.' + ext) else base
+        stem = stem or 'in'
+    inp = os.path.join(wd, stem + ('.' + ext if ext else ''))
+    print('audio src ext=%s file=%s' % (ext or '?', os.path.basename(inp)))
+    try:
+        dl = download_to(SRC, inp)
+    except Exception as e:
+        fail('源下载失败：%s' % e)
+    print('downloaded %d bytes' % dl)
+
+    sn = sniff_audio_ext(inp, ext)
+    if sn != ext and sn in ENC_EXTS:
+        inp2 = os.path.join(wd, stem + '.' + sn)
+        os.rename(inp, inp2)
+        inp, ext = inp2, sn
+        print('sniff -> %s' % os.path.basename(inp))
+
+    dec = inp
+    if ext in ENC_EXTS:
+        dec, why = um_decrypt(inp, os.path.join(wd, 'dec'))
+        if not dec:
+            fail('解密失败（%s）：%s' % (ext, why))
+        print('decrypted -> %s (%d bytes)' % (os.path.basename(dec), os.path.getsize(dec)))
+
+    codec = audio_codec([], dec)
+    src_dur = duration_of(dec, [])
+    print('decoded codec=%s dur=%.1fs' % (codec or '?', src_dur))
+    if not codec:
+        fail('解密后的文件不是可识别的音频（密钥不对或文件损坏）')
+
+    mode = 'copy'
+    if codec == 'mp3':
+        # 源本身是 mp3：解密后原样直通，不二次压缩
+        shutil.copyfile(dec, OUT)
+    else:
+        mode = 'lame'
+        base_cmd = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-i', dec,
+                    '-map', '0:a:0', '-c:a', 'libmp3lame', '-b:a', MP3BR,
+                    '-id3v2_version', '3', '-map_metadata', '0']
+        # 先试把内嵌封面当 attached_pic 带进 mp3；失败退回纯音频
+        cmd = base_cmd + ['-map', '0:v:0?', '-c:v', 'copy', '-disposition:v:0', 'attached_pic',
+                          '-f', 'mp3', OUT]
+        rc, tail = run_ffmpeg(cmd)
+        if rc != 0 or not os.path.exists(OUT) or os.path.getsize(OUT) <= 0:
+            print('带封面封装失败 rc=%s，退回纯音频' % rc)
+            try:
+                if os.path.exists(OUT):
+                    os.remove(OUT)
+            except Exception:
+                pass
+            cmd = base_cmd + ['-f', 'mp3', OUT]
+            rc, tail = run_ffmpeg(cmd)
+        if rc != 0 or not os.path.exists(OUT) or os.path.getsize(OUT) <= 0:
+            fail('mp3 转码失败（rc=%s）：%s' % (rc, tail or '未知错误'))
+
+    size = os.path.getsize(OUT) if os.path.exists(OUT) else 0
+    if size <= 0:
+        fail('没有产出')
+    fname, out_dur = format_info(OUT)
+    if 'mp3' not in fname or out_dur <= 0:
+        fail('产物不是完整的 mp3（ffprobe 读到：%s）' % (fname or '空'))
+    info = {'ok': True, 'kind': 'audio', 'size': size, 'dur': round(out_dur, 1),
+            'src_dur': round(src_dur, 1), 'src_fmt': ext, 'codec': codec,
+            'mp3br': MP3BR, 'mode': mode}
+    with open('result.json', 'w', encoding='utf-8') as f:
+        json.dump(info, f, ensure_ascii=False)
+    print('OK %s' % json.dumps(info, ensure_ascii=False))
+
+
+if IS_AUDIO:
+    audio_flow()
+    sys.exit(0)
 
 # 只有 HLS 才需要绕扩展名白名单；mp4 直链带这些选项会让 ffmpeg 报 "Option not found"
 IS_HLS = ('.m3u8' in SRC.lower()) or ('/hls/' in SRC.lower()) or ('.m3u' in SRC.lower())
