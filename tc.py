@@ -13,11 +13,12 @@
 #   ACODEC  可选，aac(默认) / copy(原音直通)
 #   PRESET  可选，x265 预设 ultrafast..placebo，默认 veryfast
 # 退出码：0 成功  2 缺参数  3 没有产出
-import os, re, sys, json, subprocess, tempfile, time, urllib.request
+import os, re, sys, json, subprocess, tempfile, time, urllib.request, posixpath
 from concurrent.futures import ThreadPoolExecutor
 
 SRC = (os.environ.get('SRC') or '').strip()
 NAME = (os.environ.get('NAME') or 'out').strip()
+NAME = re.sub(r'[^A-Za-z0-9_.-]', '_', NAME).strip('.') or 'out'   # 文件名只留安全字符
 CRF = (os.environ.get('CRF') or '34').strip()
 try:
     _v = int(float(CRF))
@@ -50,8 +51,7 @@ OUT = NAME + '.mp4'
 ERR_JSON = 'error.json'
 UA = {'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122 Mobile Safari/537.36'}
 PROTO = ['-protocol_whitelist', 'file,http,https,tcp,tls,crypto']
-MAP_INIT = 0     # 缓存 #EXT-X-MAP 的初始化段
-MAP_CACHE = {}   # 同一个 URL 只下一次（BYTERANGE 复用）
+MAP_CACHE = {}   # 同一个分片 URL 只下一次（BYTERANGE 复用）
 
 if not SRC:
     print('no SRC'); sys.exit(2)
@@ -98,14 +98,30 @@ def duration_of(src, ext_opts):
         return 0.0
 
 
+def audio_codec(ext_opts, src):
+    """源第一条音轨的编码名；没有音轨返回 ''。"""
+    args = ['ffprobe', '-v', 'error'] + ext_opts + list(PROTO) + [
+        '-select_streams', 'a:0', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', src]
+    try:
+        r = _run(args, timeout=120)
+    except Exception:
+        return ''
+    return (r.stdout or '').strip().split('\n')[0].strip().lower()
+
+
 def abspath(base, u):
+    """把清单里的相对地址拼成绝对地址（顺带把 ../ 归一化）。"""
+    u = u.strip()
     if u.startswith('http://') or u.startswith('https://'):
         return u
-    m = re.match(r'(https?://[^/]+)', base)
-    host = m.group(1) if m else ''
+    m = re.match(r'(https?://[^/]+)(/.*)?$', base)
+    host, bpath = (m.group(1), m.group(2) or '/') if m else ('', '/')
+    if u.startswith('//'):
+        return 'https:' + u
     if u.startswith('/'):
         return host + u
-    return base.rsplit('/', 1)[0] + '/' + u
+    joined = posixpath.normpath(posixpath.join(bpath.rsplit('/', 1)[0] + '/', u))
+    return host + joined
 
 
 def pick_variant(txt, base):
@@ -228,13 +244,14 @@ def localize():
     return p
 
 
-def build(args, ext_opts, src):
+def build(args, ext_opts, src, acodec=None):
+    acodec = acodec or ACODEC
     base = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-xerror'] + ext_opts + list(PROTO) + [
         '-i', src, '-map', '0:v:0', '-map', '0:a:0?']
     venc = ['-c:v', 'libx265', '-preset', PRESET, '-crf', CRF,
             '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-r', str(FPS),
             '-max_muxing_queue_size', '1024']
-    if ACODEC == 'copy':
+    if acodec == 'copy':
         aenc = ['-c:a', 'copy']
     else:
         aenc = ['-c:a', 'aac', '-b:a', ABR, '-ac', str(AC)]
@@ -242,15 +259,40 @@ def build(args, ext_opts, src):
 
 
 def fail(msg):
-    """把失败原因写成 error.json，workflow 会连它一起挂到 Release，客户端能读到真因。"""
+    """把失败原因写成 error.json，workflow 会连它一起挂到 Release，客户端能读到真因。
+    顺手把残缺的 mp4 删掉，免得 workflow 误把它当成品发布。"""
     print('ERROR: %s' % msg)
+    try:
+        if os.path.exists(OUT):
+            os.remove(OUT)
+    except Exception:
+        pass
     try:
         with open(ERR_JSON, 'w', encoding='utf-8') as f:
             json.dump({'ok': False, 'reason': msg, 'src': SRC, 'crf': CRF, 'fps': FPS,
-                       'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC}, f, ensure_ascii=False)
+                       'res': RES, 'abr': ABR, 'ac': AC, 'acodec': ACODEC, 'preset': PRESET},
+                      f, ensure_ascii=False)
     except Exception:
         pass
     sys.exit(3)
+
+
+def run_ffmpeg(cmd):
+    """跑 ffmpeg，把 stderr 落盘（失败时取尾部写进 error.json），返回 (rc, 末尾错误行)。"""
+    log = os.path.join(tempfile.gettempdir(), 'ff_%d.log' % os.getpid())
+    with open(log, 'w', encoding='utf-8', errors='ignore') as lf:
+        p = subprocess.run(cmd, stderr=lf, stdout=subprocess.DEVNULL)
+    tail = ''
+    try:
+        with open(log, 'r', encoding='utf-8', errors='ignore') as lf:
+            rows = [x.strip() for x in lf.read().splitlines() if x.strip()]
+        rows = [x for x in rows if not x.startswith('x265 [info]') and not x.startswith('  x265')]
+        tail = ' | '.join(rows[-2:])[:300]
+        for x in rows[-12:]:
+            print('  ffmpeg:', x[:300])
+    except Exception:
+        pass
+    return p.returncode, tail
 
 
 # 只有 HLS 才需要绕扩展名白名单；mp4 直链带这些选项会让 ffmpeg 报 "Option not found"
@@ -284,6 +326,14 @@ else:
 src_dur = duration_of(use_src, use_ext)
 print('src duration=%s' % src_dur)
 
+# 原音直通只在源音轨本来就是 mp4 能装的编码（aac）时才用，否则自动退回 aac 重编码
+if ACODEC == 'copy':
+    ac_src = audio_codec(use_ext, use_src)
+    print('src audio codec=%s' % (ac_src or '(无音轨)'))
+    if ac_src and ac_src not in ('aac',):
+        print('源音轨是 %s，mp4 装不了 copy，自动改回 aac 重编码' % ac_src)
+        ACODEC = 'aac'
+
 # 分辨率按目标高度缩：源高 > 目标才缩；RES=0 表示保持源分辨率
 args = []
 if RES > 0 and (h > RES or h == 0):
@@ -293,22 +343,29 @@ print('params: crf=%s fps=%s res=%s abr=%s ac=%s acodec=%s preset=%s'
       % (CRF, FPS, RES or '源', ABR, AC, ACODEC, PRESET))
 cmd = build(args, use_ext, use_src)
 print('cmd:', ' '.join(cmd))
-p = subprocess.run(cmd)
-if p.returncode != 0 or not os.path.exists(OUT):
-    print('first try rc=%s' % p.returncode)
+rc, tail = run_ffmpeg(cmd)
+if rc != 0 or not os.path.exists(OUT) or os.path.getsize(OUT) <= 0:
+    print('first try rc=%s' % rc)
     loc = localize()
     if loc:
         src_dur = src_dur or duration_of(loc, ['-allowed_extensions', 'ALL'])
         cmd = build(args, [], loc)
         print('retry cmd:', ' '.join(cmd))
-        subprocess.run(cmd)
+        rc, tail = run_ffmpeg(cmd)
+    else:
+        print('没法本地化重试')
 
 # ---------------- 出件检查 ----------------
+# 不设体积/时长门槛（短视频几 MB 正常），但 ffmpeg 自己报错、或容器读不出来都算失败
+if rc != 0:
+    fail('ffmpeg 转码失败（rc=%s）：%s' % (rc, tail or '源拉不全/源已失效/需要鉴权'))
 if not os.path.exists(OUT) or os.path.getsize(OUT) <= 0:
     fail('没有产出（源可能已失效、需要鉴权，或分片全失败）')
 
 size = os.path.getsize(OUT)
-out_dur = duration_of(OUT, [])          # 只用来记录，不参与判定
+out_dur = duration_of(OUT, [])          # 只用来记录 + 确认容器能读（不是时长门槛）
+if out_dur <= 0:
+    fail('产物容器不完整（ffprobe 读不出时长），已丢弃')
 pretty = '%.2f MB' % (size / 1048576.0)
 print('out=%s size=%d bytes (%s) dur=%.1fs' % (OUT, size, pretty, out_dur))
 
