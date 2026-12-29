@@ -444,6 +444,11 @@ def audio_flow():
     wd = tempfile.mkdtemp()
     # 源文件名要保留（QQ 的 mflac/mgg 靠文件名里的歌曲 mid 推导密钥）
     base = re.split(r'[?#]', SRC, 1)[0].rsplit('/', 1)[-1]
+    try:
+        from urllib.parse import unquote
+        base = unquote(base)
+    except Exception:
+        pass
     base = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', base)[:120].strip()
     ext = SRC_EXT
     if ext not in ENC_EXTS and ext not in PLAIN_AUDIO_EXTS:
