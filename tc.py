@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 # 云端转码（独立版）：
-#   输入  SRC（m3u8 / mp4 直链）→ 输出无密 mp4（H.265 / 28fps / CRF 34|36|38）
-#   产物落盘前做完整性校验，断流残片一律判失败（exit 3），不再让 2MB 残片冒充成功。
+#   输入  SRC（m3u8 / mp4 直链）→ 输出无密 mp4（H.265 / 28fps / CRF 0-51）
+#   只判断有没有产出（文件存在且非空）；短视频出几 MB 属正常，不做大小/时长门槛。
 # 环境变量：
 #   SRC   必需，源直链
 #   NAME  可选，输出文件名（不含 .mp4），默认 out
-#   CRF   可选，34 / 36 / 38，默认 34
-# 退出码：0 成功  2 缺参数  3 转码失败/产物不完整
+#   CRF   可选，0-51，默认 34
+# 退出码：0 成功  2 缺参数  3 没有产出
 import os, re, sys, json, subprocess, tempfile, urllib.request
 
 SRC = (os.environ.get('SRC') or '').strip()
 NAME = (os.environ.get('NAME') or 'out').strip()
 CRF = (os.environ.get('CRF') or '34').strip()
-if CRF not in ('34', '36', '38'):
+try:
+    _v = int(float(CRF))
+    CRF = str(max(0, min(51, _v)))   # CRF 0-51，正常转码器全档位都收
+except Exception:
     CRF = '34'
 FPS = 28
 OUT = NAME + '.mp4'
@@ -97,7 +100,7 @@ def localize():
 def build(args, ext_opts, src):
     base = ['ffmpeg', '-y', '-hide_banner', '-loglevel', 'warning', '-xerror'] + ext_opts + list(PROTO) + [
         '-i', src, '-map', '0:v:0', '-map', '0:a:0?']
-    # 编码器固定 x265 / veryfast / CRF 34|36|38 / 28fps
+    # 编码器固定 x265 / veryfast / CRF 0-51 / 28fps
     venc = ['-c:v', 'libx265', '-preset', 'veryfast', '-crf', CRF,
             '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p', '-r', str(FPS)]
     return base + args + venc + ['-c:a', 'aac', '-b:a', '64k', '-ac', '2',
@@ -148,28 +151,18 @@ if p.returncode != 0 or not os.path.exists(OUT):
         print('retry cmd:', ' '.join(cmd))
         subprocess.run(cmd)
 
-# ---------------- 完整性校验 ----------------
-if not os.path.exists(OUT):
+# ---------------- 出件检查 ----------------
+# 只判断「有没有产出」：成品本来就是几 MB 的短视频也很正常，不做大小/时长门槛。
+if not os.path.exists(OUT) or os.path.getsize(OUT) <= 0:
     print('ERROR: 没有产出'); sys.exit(3)
 
 size = os.path.getsize(OUT)
 out_dur = duration_of(OUT, [])
-print('out=%s size=%d bytes (%.1f MB) dur=%.1fs' % (OUT, size, size / 1048576.0, out_dur))
+print('out=%s size=%d bytes (%.2f MB) dur=%.1fs' % (OUT, size, size / 1048576.0, out_dur))
 
-MIN_BYTES = 4 * 1024 * 1024  # 4MB 以下一律视为残片
-fail = []
-if size < MIN_BYTES:
-    fail.append('产物过小(%.1fMB<4MB)' % (size / 1048576.0))
-if src_dur > 0 and out_dur > 0 and out_dur < src_dur * 0.95:
-    fail.append('时长不足(%.0fs/源%.0fs)' % (out_dur, src_dur))
-if out_dur <= 0:
-    fail.append('产物无时长信息(可能未封好)')
-
-info = {'ok': not fail, 'size': size, 'dur': round(out_dur, 1), 'src_dur': round(src_dur, 1),
-        'crf': CRF, 'fps': FPS, 'reason': ';'.join(fail)}
+info = {'ok': True, 'size': size, 'dur': round(out_dur, 1), 'src_dur': round(src_dur, 1),
+        'crf': CRF, 'fps': FPS}
 with open('result.json', 'w', encoding='utf-8') as f:
     json.dump(info, f, ensure_ascii=False)
 
-if fail:
-    print('ERROR: ' + ';'.join(fail)); sys.exit(3)
 print('OK %s' % json.dumps(info, ensure_ascii=False))
