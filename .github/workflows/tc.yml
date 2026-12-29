@@ -1,7 +1,7 @@
 name: tc
 
 # 独立的云端转码工作流：派一条 src 直链 → 跑 ffmpeg → 产物挂到 Release
-# 参数固定：H.265 / 28fps / CRF 34|36|38（档位由调用方传 crf）
+# 编码器固定 H.265；CRF / 帧率 / 分辨率 / 音频全部由调用方传参
 
 on:
   workflow_dispatch:
@@ -21,6 +21,26 @@ on:
         description: "0-51，常用 18(极清) 22 26 30 34(默认) 38 42 46(极省)"
         required: false
         default: "34"
+      fps:
+        description: "帧率 1-120，默认 28"
+        required: false
+        default: "28"
+      res:
+        description: "目标高度 360/480/540/720/1080…，0=不缩放，默认 480"
+        required: false
+        default: "480"
+      abr:
+        description: "音频码率 32k/48k/64k/96k/128k，默认 64k"
+        required: false
+        default: "64k"
+      ac:
+        description: "声道 1/2，默认 2"
+        required: false
+        default: "2"
+      acodec:
+        description: "aac(默认) 或 copy(原音直通不重压)"
+        required: false
+        default: "aac"
 
 permissions:
   contents: write
@@ -47,6 +67,11 @@ jobs:
           SRC: ${{ inputs.src }}
           NAME: ${{ inputs.name }}
           CRF: ${{ inputs.crf }}
+          FPS: ${{ inputs.fps }}
+          RES: ${{ inputs.res }}
+          ABR: ${{ inputs.abr }}
+          AC: ${{ inputs.ac }}
+          ACODEC: ${{ inputs.acodec }}
         run: python3 tc.py
 
       - name: publish
