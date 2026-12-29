@@ -1,7 +1,7 @@
 name: tc
 
 # 独立的云端转码工作流：派一条 src 直链 → 跑 ffmpeg → 产物挂到 Release
-# 编码器固定 H.265；CRF / 帧率 / 分辨率 / 音频全部由调用方传参
+# 编码器固定 H.265；CRF / 帧率 / 分辨率 / 音频 / 预设 全部由调用方传参
 
 on:
   workflow_dispatch:
@@ -41,12 +41,17 @@ on:
         description: "aac(默认) 或 copy(原音直通不重压)"
         required: false
         default: "aac"
+      preset:
+        description: "x265 预设 ultrafast/veryfast(默认)/fast/medium/slow"
+        required: false
+        default: "veryfast"
 
 permissions:
   contents: write
 
+# 按 tag 分组：不同任务并行，不会互相排队（同一 tag 才串行，防重复创建 Release）
 concurrency:
-  group: tc-encode
+  group: tc-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -63,6 +68,8 @@ jobs:
           ffmpeg -version | head -1
 
       - name: transcode
+        id: tc
+        continue-on-error: true
         env:
           SRC: ${{ inputs.src }}
           NAME: ${{ inputs.name }}
@@ -72,8 +79,10 @@ jobs:
           ABR: ${{ inputs.abr }}
           AC: ${{ inputs.ac }}
           ACODEC: ${{ inputs.acodec }}
+          PRESET: ${{ inputs.preset }}
         run: python3 tc.py
 
+      # 成功发成品；失败也发一条（带 error.json），让客户端能读到真实原因
       - name: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -82,9 +91,26 @@ jobs:
           TAG="${{ inputs.tag }}"
           if [ -z "$NAME" ]; then NAME=out; fi
           if [ -z "$TAG" ]; then TAG="tc-$(date +%Y%m%d%H%M%S)"; fi
-          ls -lH "${NAME}.mp4"
-          NOTES="$(cat result.json)"
-          gh release create "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" \
-            --title "$TAG" --notes "$NOTES"
-          echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
-          echo "CRF=${{ inputs.crf }} SIZE=$(stat -c%s "${NAME}.mp4")" >> $GITHUB_STEP_SUMMARY
+          P="crf=${{ inputs.crf }} fps=${{ inputs.fps }} res=${{ inputs.res }} abr=${{ inputs.abr }} ac=${{ inputs.ac }} acodec=${{ inputs.acodec }} preset=${{ inputs.preset }}"
+          if [ -f "${NAME}.mp4" ]; then
+            NOTES="$(cat result.json)"
+            gh release create "$TAG" "${NAME}.mp4" result.json --repo "${{ github.repository }}" \
+              --title "$TAG" --notes "$NOTES"
+            echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
+            echo "OK SIZE=$(stat -c%s "${NAME}.mp4") $P" >> $GITHUB_STEP_SUMMARY
+          elif [ -f error.json ]; then
+            NOTES="$(cat error.json)"
+            gh release create "$TAG" error.json --repo "${{ github.repository }}" \
+              --title "$TAG · 失败" --notes "$NOTES"
+            echo "TAG=${TAG}" >> $GITHUB_STEP_SUMMARY
+            echo "FAIL $(cat error.json) $P" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "既没有成品也没有 error.json" >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: result
+        run: |
+          if [ "${{ steps.tc.outcome }}" != "success" ]; then
+            echo "转码步骤失败，细节见上面的 transcode 日志或 Release 里的 error.json"
+            exit 1
+          fi
