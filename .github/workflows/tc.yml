@@ -18,7 +18,7 @@ on:
         required: false
         default: ""
       crf:
-        description: "34 (省流) | 36 (标准) | 38 (极小)"
+        description: "0-51，常用 18(极清) 22 26 30 34(默认) 38 42 46(极省)"
         required: false
         default: "34"
 
